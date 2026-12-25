@@ -77,6 +77,8 @@ internal sealed partial class OpenAIChatClient : IChatClient
         _ = Throw.IfNull(serviceType);
 
         return
+            serviceKey is OpenAIClientExtensions.HasPartialOutputServiceKey && serviceType == typeof(Func<ChatResponseUpdate, bool>) ?
+                (Func<ChatResponseUpdate, bool>)HasPartialOutput :
             serviceKey is not null ? null :
             serviceType == typeof(ChatClientMetadata) ? _metadata :
             serviceType == typeof(ChatClient) ? _chatClient :
@@ -84,6 +86,15 @@ internal sealed partial class OpenAIChatClient : IChatClient
             serviceType.IsInstanceOfType(this) ? this :
             null;
     }
+
+    /// <summary>Returns whether the event behind <paramref name="update"/> has part of a function call or refusal, or unsurfaced reasoning.</summary>
+    /// <remarks>These are not in the contents of the update. Only the last update has the complete function calls.</remarks>
+    private static bool HasPartialOutput(ChatResponseUpdate update) =>
+        update.RawRepresentation is StreamingChatCompletionUpdate raw &&
+        (!string.IsNullOrEmpty(raw.RefusalUpdate) ||
+         HasUnsurfacedReasoningDelta(raw) ||
+         (raw.ToolCallUpdates is { Count: > 0 } toolCallUpdates &&
+          toolCallUpdates.Any(t => !string.IsNullOrEmpty(t.FunctionName) || t.FunctionArgumentsUpdate?.ToMemory().IsEmpty is false)));
 
     /// <inheritdoc />
     [Experimental(DiagnosticIds.Experiments.AIOpenAIResponses)]
@@ -873,6 +884,10 @@ internal sealed partial class OpenAIChatClient : IChatClient
     /// <summary>Tries to extract reasoning text from a streaming chat completion update's Patch.</summary>
     private static bool TryGetReasoningDelta(StreamingChatCompletionUpdate update, [NotNullWhen(true)] out string? reasoningText)
         => update.Patch.TryGetValue("$.choices[0].delta.reasoning_content"u8, out reasoningText) && reasoningText is not null;
+
+    /// <summary>Returns whether a streaming chat completion update has reasoning text in the field that Ollama, vLLM, and others use.</summary>
+    private static bool HasUnsurfacedReasoningDelta(StreamingChatCompletionUpdate update)
+        => update.Patch.TryGetValue("$.choices[0].delta.reasoning"u8, out string? reasoningText) && !string.IsNullOrEmpty(reasoningText);
 
     /// <summary>Tries to extract reasoning text from a non-streaming chat completion's Patch.</summary>
     private static bool TryGetReasoningMessage(ChatCompletion completion, [NotNullWhen(true)] out string? reasoningText)

@@ -7,6 +7,7 @@ using System.ClientModel.Primitives;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -63,6 +64,7 @@ public class OpenAIResponseClientTests
 
         Assert.Same(chatClient, chatClient.GetService<IChatClient>());
         Assert.Same(openAIClient, chatClient.GetService<ResponsesClient>());
+        Assert.Null(chatClient.GetService<Func<ChatResponseUpdate, bool>>("unknown"));
 
         using IChatClient pipeline = chatClient
             .AsBuilder()
@@ -7437,6 +7439,89 @@ public class OpenAIResponseClientTests
         var activity = Assert.Single(activities);
         Assert.Equal("responses", activity.GetTagItem("openai.api.type"));
         Assert.Equal("default", activity.GetTagItem("openai.response.service_tier"));
+    }
+
+    [Fact]
+    public async Task StreamingChunkMetrics_RecordedForPartsOfToolCallsRefusalAndEncryptedReasoning()
+    {
+        (string update, bool isChunk)[] stream =
+        [
+            ("""{"type":"response.created","response":{"id":"resp_1","object":"response","created_at":1741891428,"status":"in_progress","model":"gpt-5","output":[]}}""", false),
+            ("""{"type":"response.output_item.added","output_index":0,"item":{"type":"mcp_list_tools","id":"mcpl_1","server_label":"docs","tools":[]}}""", false),
+            ("""{"type":"response.output_item.done","output_index":0,"item":{"type":"mcp_list_tools","id":"mcpl_1","server_label":"docs","tools":[]}}""", false),
+
+            ("""{"type":"response.output_item.added","output_index":1,"item":{"type":"reasoning","id":"rs_1","summary":[]}}""", false),
+            ("""{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_1","summary":[]}}""", false),
+            ("""{"type":"response.output_item.added","output_index":2,"item":{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"gAAA"}}""", false),
+            ("""{"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"gAAABBBB"}}""", true),
+
+            ("""{"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"GetWeather","arguments":""}}""", true),
+            ("""{"type":"response.function_call_arguments.delta","output_index":3,"item_id":"fc_1","delta":""}""", false),
+            ("""{"type":"response.function_call_arguments.delta","output_index":3,"item_id":"fc_1"}""", false),
+            ("""{"type":"response.function_call_arguments.delta","output_index":3,"item_id":"fc_1","delta":"{}"}""", true),
+            ("""{"type":"response.function_call_arguments.done","output_index":3,"item_id":"fc_1","arguments":"{}"}""", false),
+            ("""{"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"GetWeather","arguments":"{}"}}""", false),
+
+            ("""{"type":"response.output_item.added","output_index":4,"item":{"type":"mcp_call","id":"mcp_1","server_label":"docs","name":"search","arguments":""}}""", true),
+            ("""{"type":"response.mcp_call.in_progress","output_index":4,"item_id":"mcp_1"}""", false),
+            ("""{"type":"response.mcp_call_arguments.delta","output_index":4,"item_id":"mcp_1"}""", false),
+            ("""{"type":"response.mcp_call_arguments.delta","output_index":4,"item_id":"mcp_1","delta":"{}"}""", true),
+            ("""{"type":"response.mcp_call_arguments.done","output_index":4,"item_id":"mcp_1","arguments":"{}"}""", false),
+            ("""{"type":"response.output_item.done","output_index":4,"item":{"type":"mcp_call","id":"mcp_1","server_label":"docs","name":"search","arguments":"{}","output":"ok"}}""", false),
+
+            ("""{"type":"response.output_item.added","output_index":5,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_2","name":"write_sql","input":""}}""", true),
+            ("""{"type":"response.custom_tool_call_input.delta","output_index":5,"item_id":"ctc_1","delta":"SELECT 1"}""", true),
+            ("""{"type":"response.custom_tool_call_input.done","output_index":5,"item_id":"ctc_1","input":"SELECT 1"}""", false),
+            ("""{"type":"response.output_item.done","output_index":5,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_2","name":"write_sql","input":"SELECT 1"}}""", false),
+
+            ("""{"type":"response.output_item.added","output_index":6,"item":{"type":"apply_patch_call","id":"apc_1","call_id":"call_3","status":"in_progress","operation":{"type":"delete_file","path":"a.txt"}}}""", true),
+            ("""{"type":"response.output_item.done","output_index":6,"item":{"type":"apply_patch_call","id":"apc_1","call_id":"call_3","status":"completed","operation":{"type":"delete_file","path":"a.txt"}}}""", false),
+
+            ("""{"type":"response.output_item.added","output_index":7,"item":{"type":"mcp_approval_request","id":"mcpr_1","server_label":"docs","name":"search","arguments":"{}"}}""", true),
+            ("""{"type":"response.output_item.done","output_index":7,"item":{"type":"mcp_approval_request","id":"mcpr_1","server_label":"docs","name":"search","arguments":"{}"}}""", false),
+
+            ("""{"type":"response.output_item.added","output_index":8,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]}}""", false),
+            ("""{"type":"response.content_part.added","output_index":8,"content_index":0,"item_id":"msg_1","part":{"type":"refusal","refusal":""}}""", false),
+            ("""{"type":"response.refusal.delta","output_index":8,"content_index":0,"item_id":"msg_1","delta":"I can't"}""", true),
+            ("""{"type":"response.refusal.delta","output_index":8,"content_index":0,"item_id":"msg_1","delta":" help."}""", true),
+            ("""{"type":"response.refusal.done","output_index":8,"content_index":0,"item_id":"msg_1","refusal":"I can't help."}""", false),
+            ("""{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1741891428,"status":"completed","model":"gpt-5","output":[]}}""", false),
+        ];
+
+        string output = string.Concat(stream.Select(s => $"data: {s.update}\n\n"));
+
+        var sourceName = Guid.NewGuid().ToString();
+        int measurements = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == sourceName && instrument.Name.EndsWith("_chunk", StringComparison.Ordinal))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<double>((instrument, measurement, tags, state) => measurements++);
+        listener.Start();
+
+        using VerbatimHttpHandler handler = new(new HttpHandlerExpectedInput(), output);
+        using HttpClient httpClient = new(handler);
+        using IChatClient client = new OpenAIClient(new ApiKeyCredential("apikey"), new OpenAIClientOptions { Transport = new HttpClientPipelineTransport(httpClient) })
+            .GetResponsesClient()
+            .AsIChatClient("gpt-5")
+            .AsBuilder()
+            .UseOpenTelemetry(sourceName: sourceName)
+            .Build();
+
+        List<bool> recorded = [];
+        await foreach (var update in client.GetStreamingResponseAsync("hello"))
+        {
+            // Each chunk adds one measurement.
+            recorded.Add(measurements > recorded.Count(r => r));
+        }
+
+        Assert.Equal(stream.Select(s => s.isChunk), recorded);
     }
 
     [Fact]

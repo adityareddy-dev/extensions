@@ -30,6 +30,10 @@ public sealed partial class OpenTelemetryChatClient : DelegatingChatClient
     internal const string SensitiveDataEnabledCustomKey = "__EnableSensitiveData__";
     internal const string SensitiveDataEnabledTrueValue = "true";
 
+    /// <summary>Key to get a function from the inner client that tells whether an update has output that isn't in its contents yet.</summary>
+    /// <remarks>The clients in Microsoft.Extensions.AI.OpenAI provide it, as they only yield complete function calls and refusals.</remarks>
+    private const string HasPartialOutputServiceKey = "__HasPartialOutput__";
+
     private readonly ActivitySource _activitySource;
     private readonly Meter _meter;
 
@@ -40,6 +44,7 @@ public sealed partial class OpenTelemetryChatClient : DelegatingChatClient
     private readonly Histogram<double> _timeToFirstChunkHistogram;
     private readonly Histogram<double> _timePerOutputChunkHistogram;
 
+    private readonly Func<ChatResponseUpdate, bool>? _hasPartialOutput;
     private readonly string? _defaultModelId;
     private readonly string? _providerName;
     private readonly string? _serverAddress;
@@ -65,6 +70,8 @@ public sealed partial class OpenTelemetryChatClient : DelegatingChatClient
             _serverAddress = metadata.ProviderUri?.Host;
             _serverPort = metadata.ProviderUri?.Port ?? 0;
         }
+
+        _hasPartialOutput = innerClient!.GetService<Func<ChatResponseUpdate, bool>>(HasPartialOutputServiceKey);
 
         string name = string.IsNullOrEmpty(sourceName) ? OpenTelemetryConsts.DefaultSourceName : sourceName!;
         _activitySource = new(name);
@@ -191,6 +198,7 @@ public sealed partial class OpenTelemetryChatClient : DelegatingChatClient
         List<ChatResponseUpdate> trackedUpdates = [];
         TimeSpan lastChunkElapsed = default;
         bool isFirstChunk = true;
+        bool hadPartialOutput = false;
         bool responseModelSet = false;
         double? timeToFirstChunk = null;
         TagList chunkMetricTags = default;
@@ -222,33 +230,36 @@ public sealed partial class OpenTelemetryChatClient : DelegatingChatClient
 
                 if (recordChunkHistograms)
                 {
-                    Debug.Assert(stopwatch is not null, "stopwatch should have been initialized when recordChunkHistograms is true");
-                    TimeSpan currentElapsed = stopwatch!.Elapsed;
-                    double delta = (currentElapsed - lastChunkElapsed).TotalSeconds;
-
                     if (!responseModelSet && update.ModelId is string modelId)
                     {
                         chunkMetricTags.Add(OpenTelemetryConsts.GenAI.Response.Model, modelId);
                         responseModelSet = true;
                     }
 
-                    if (isFirstChunk)
+                    if (HasOutput(update, ref hadPartialOutput))
                     {
-                        isFirstChunk = false;
-                        timeToFirstChunk = delta;
-                        if (_timeToFirstChunkHistogram.Enabled)
-                        {
-                            _timeToFirstChunkHistogram.Record(delta, chunkMetricTags);
-                        }
-                    }
-                    else if (_timePerOutputChunkHistogram.Enabled)
-                    {
-                        _timePerOutputChunkHistogram.Record(delta, chunkMetricTags);
-                    }
+                        Debug.Assert(stopwatch is not null, "stopwatch should have been initialized when recordChunkHistograms is true");
+                        TimeSpan currentElapsed = stopwatch!.Elapsed;
+                        double delta = (currentElapsed - lastChunkElapsed).TotalSeconds;
 
-                    lastChunkElapsed = currentElapsed;
+                        if (isFirstChunk)
+                        {
+                            isFirstChunk = false;
+                            timeToFirstChunk = delta;
+                            if (_timeToFirstChunkHistogram.Enabled)
+                            {
+                                _timeToFirstChunkHistogram.Record(delta, chunkMetricTags);
+                            }
+                        }
+                        else if (_timePerOutputChunkHistogram.Enabled)
+                        {
+                            _timePerOutputChunkHistogram.Record(delta, chunkMetricTags);
+                        }
+
+                        lastChunkElapsed = currentElapsed;
+                    }
                 }
-                else if (activity is not null && timeToFirstChunk is null)
+                else if (activity is not null && timeToFirstChunk is null && HasOutput(update, ref hadPartialOutput))
                 {
                     Debug.Assert(stopwatch is not null, "stopwatch should have been initialized when activity is not null");
                     timeToFirstChunk = stopwatch!.Elapsed.TotalSeconds;
@@ -268,6 +279,42 @@ public sealed partial class OpenTelemetryChatClient : DelegatingChatClient
 
             await responseEnumerator.DisposeAsync();
         }
+    }
+
+    /// <summary>Returns whether <paramref name="content"/> is new output from the model.</summary>
+    /// <remarks>A complete function call or refusal isn't new when the inner client has reported its parts.</remarks>
+    private static bool IsOutput(AIContent? content, bool hadPartialOutput) => content switch
+    {
+        TextContent tc => !string.IsNullOrEmpty(tc.Text),
+        TextReasoningContent trc => !string.IsNullOrEmpty(trc.Text) || !string.IsNullOrEmpty(trc.ProtectedData),
+        DataContent dc => !dc.Data.IsEmpty,
+        FunctionCallContent or McpServerToolCallContent or ToolApprovalRequestContent => !hadPartialOutput,
+        ErrorContent ec => !hadPartialOutput && ec.ErrorCode is "Refusal", // Refusals arrive as errors with this code.
+        WebSearchToolCallContent wstcc => wstcc.Queries?.Any(q => !string.IsNullOrEmpty(q)) is true,
+        ImageGenerationToolResultContent igtrc => igtrc.Outputs is { Count: > 0 },
+        null or UsageContent or ImageGenerationToolCallContent or ToolResultContent or InputResponseContent => false,
+        _ => content.GetType() != typeof(AIContent), // The base type only holds annotations or a raw item.
+    };
+
+    /// <summary>Returns whether <paramref name="update"/> has new output from the model. Only updates with output count as chunks.</summary>
+    /// <remarks>Updates that only have a role, IDs, usage, a status, or an error don't count.</remarks>
+    private bool HasOutput(ChatResponseUpdate update, ref bool hadPartialOutput)
+    {
+        if (_hasPartialOutput?.Invoke(update) is true)
+        {
+            hadPartialOutput = true;
+            return true;
+        }
+
+        foreach (AIContent content in update.Contents)
+        {
+            if (IsOutput(content, hadPartialOutput))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Creates an activity for a chat request, or returns <see langword="null"/> if not enabled.</summary>

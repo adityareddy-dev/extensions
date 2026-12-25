@@ -74,7 +74,7 @@ internal static class OpenTelemetryConsts
 
             public static class TimeToFirstChunk
             {
-                public const string Description = "Measures the time to receive the first chunk in a streaming operation";
+                public const string Description = "Measures the time to receive the first output chunk in a streaming operation";
                 public const string Name = "gen_ai.client.operation.time_to_first_chunk";
                 public static readonly double[] ExplicitBucketBoundaries = OperationDuration.ExplicitBucketBoundaries;
             }

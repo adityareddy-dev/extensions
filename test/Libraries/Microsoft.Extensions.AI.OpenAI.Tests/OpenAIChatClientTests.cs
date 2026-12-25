@@ -7,6 +7,7 @@ using System.ClientModel.Primitives;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -86,6 +87,7 @@ public class OpenAIChatClientTests
 
         Assert.Same(chatClient, chatClient.GetService<IChatClient>());
         Assert.Same(openAIClient, chatClient.GetService<ChatClient>());
+        Assert.Null(chatClient.GetService<Func<ChatResponseUpdate, bool>>("unknown"));
 
         using IChatClient pipeline = chatClient
             .AsBuilder()
@@ -2127,5 +2129,62 @@ public class OpenAIChatClientTests
         Assert.Equal("chat_completions", activity.GetTagItem("openai.api.type"));
         Assert.Equal("default", activity.GetTagItem("openai.response.service_tier"));
         Assert.Equal("fp_test", activity.GetTagItem("openai.response.system_fingerprint"));
+    }
+
+    [Fact]
+    public async Task StreamingChunkMetrics_RecordedForReasoningAndPartsOfFunctionCallAndRefusal()
+    {
+        (string delta, bool isChunk)[] stream =
+        [
+            ("""{"role":"assistant","content":null,"refusal":""}""", false),
+            ("""{"reasoning":""}""", false),
+            ("""{"reasoning":"Hmm"}""", true),
+            ("""{"refusal":"I can't"}""", true),
+            ("""{"refusal":" help."}""", true),
+            ("""{"tool_calls":[{"index":0,"id":"call_1","type":"function"}]}""", false),
+            ("""{"tool_calls":[{"index":0,"function":{"name":"GetWeather","arguments":""}}]}""", true),
+            ("""{"tool_calls":[{"index":0,"function":{"arguments":""}}]}""", false),
+            ("""{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}""", true),
+            ("""{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]}""", true),
+            ("{}", false),
+        ];
+
+        string output = string.Concat(stream.Select(s =>
+            $$"""data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1727888631,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{{s.delta}}}]}""" + "\n\n")) +
+            "data: [DONE]\n\n";
+
+        var sourceName = Guid.NewGuid().ToString();
+        int measurements = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == sourceName && instrument.Name.EndsWith("_chunk", StringComparison.Ordinal))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<double>((instrument, measurement, tags, state) => measurements++);
+        listener.Start();
+
+        using VerbatimHttpHandler handler = new(new HttpHandlerExpectedInput(), output);
+        using HttpClient httpClient = new(handler);
+        using IChatClient client = new OpenAIClient(new ApiKeyCredential("apikey"), new OpenAIClientOptions { Transport = new HttpClientPipelineTransport(httpClient) })
+            .GetChatClient("gpt-4o-mini")
+            .AsIChatClient()
+            .AsBuilder()
+            .UseOpenTelemetry(sourceName: sourceName)
+            .Build();
+
+        List<bool> recorded = [];
+        await foreach (var update in client.GetStreamingResponseAsync("hello"))
+        {
+            // Each chunk adds one measurement.
+            recorded.Add(measurements > recorded.Count(r => r));
+        }
+
+        // The last update only has what the others had parts of.
+        Assert.Equal([.. stream.Select(s => s.isChunk), false], recorded);
     }
 }

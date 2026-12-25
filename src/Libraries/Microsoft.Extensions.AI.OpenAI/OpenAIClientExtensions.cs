@@ -34,6 +34,9 @@ public static class OpenAIClientExtensions
     /// <summary>Key into AdditionalProperties used to store a strict option.</summary>
     private const string StrictKey = "strict";
 
+    /// <summary>Key OpenTelemetryChatClient uses to get a function that tells whether an update has output that isn't in its contents yet.</summary>
+    internal const string HasPartialOutputServiceKey = "__HasPartialOutput__";
+
     /// <summary>Gets the default OpenAI endpoint.</summary>
     internal static Uri DefaultOpenAIEndpoint { get; } = new("https://api.openai.com/v1");
 

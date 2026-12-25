@@ -90,6 +90,8 @@ internal sealed class OpenAIResponsesChatClient : IChatClient
         _ = Throw.IfNull(serviceType);
 
         return
+            serviceKey is OpenAIClientExtensions.HasPartialOutputServiceKey && serviceType == typeof(Func<ChatResponseUpdate, bool>) ?
+                (Func<ChatResponseUpdate, bool>)HasPartialOutput :
             serviceKey is not null ? null :
             serviceType == typeof(ChatClientMetadata) ? _metadata :
             serviceType == typeof(ResponsesClient) ? _responseClient :
@@ -97,6 +99,21 @@ internal sealed class OpenAIResponsesChatClient : IChatClient
             serviceType.IsInstanceOfType(this) ? this :
             null;
     }
+
+    /// <summary>Returns whether the event behind <paramref name="update"/> has part of a tool call or refusal.</summary>
+    /// <remarks>These are not in the contents of the update. Only the update for the completed item or refusal has them.</remarks>
+    private static bool HasPartialOutput(ChatResponseUpdate update) => update.RawRepresentation switch
+    {
+        // Tool calls start with a name or an operation. Encrypted reasoning may be incomplete here, so only the completed item counts.
+        StreamingResponseOutputItemAddedUpdate added => added.Item is
+            FunctionCallResponseItem or McpToolCallItem or McpToolCallApprovalRequestItem or CustomToolCallItem or ApplyPatchCallItem,
+
+        StreamingResponseFunctionCallArgumentsDeltaUpdate functionDelta => functionDelta.Delta?.ToMemory().IsEmpty is false,
+        StreamingResponseMcpCallArgumentsDeltaUpdate mcpDelta => mcpDelta.Delta?.ToMemory().IsEmpty is false,
+        StreamingResponseCustomToolCallInputDeltaUpdate customDelta => !string.IsNullOrEmpty(customDelta.InputDelta),
+        StreamingResponseRefusalDeltaUpdate refusalDelta => !string.IsNullOrEmpty(refusalDelta.Delta),
+        _ => false,
+    };
 
     /// <inheritdoc />
     public async Task<ChatResponse> GetResponseAsync(

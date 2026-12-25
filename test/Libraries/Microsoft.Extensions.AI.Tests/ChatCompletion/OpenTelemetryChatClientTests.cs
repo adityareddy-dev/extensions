@@ -1390,6 +1390,275 @@ public class OpenTelemetryChatClientTests
         Assert.Empty(timePerOutputChunkCollector.GetMeasurementSnapshot());
     }
 
+    [Fact]
+    public async Task StreamingChunkMetrics_RecordedOnlyForUpdatesWithOutput()
+    {
+        (AIContent[] contents, bool isChunk)[] stream =
+        [
+            ([], false),
+            ([null!], false),
+            ([new TextContent("")], false),
+            ([new AIContent { RawRepresentation = new object() }], false),
+            ([new TextReasoningContent("") { ProtectedData = "" }], false),
+            ([new DataContent(Array.Empty<byte>(), "audio/wav")], false),
+            ([new ErrorContent("The service is slow") { ErrorCode = "slow_down" }], false),
+            ([new WebSearchToolCallContent("call1")], false),
+            ([new WebSearchToolCallContent("call1") { Queries = [""] }], false),
+            ([new ImageGenerationToolCallContent("call2")], false),
+            ([new UsageContent(new() { InputTokenCount = 10 })], false),
+
+            ([new TextReasoningContent("Hmm")], true),
+            ([new TextReasoningContent("") { ProtectedData = "encrypted" }], true),
+            ([new TextContent("The")], true),
+            ([new TextContent(" ")], true),
+            ([new TextContent("")], false),
+            ([new UsageContent(new() { OutputTokenCount = 20 })], false),
+            ([new UsageContent(new() { OutputTokenCount = 20 }), new TextContent("whale")], true),
+            ([new ErrorContent("I can't help with that.") { ErrorCode = "Refusal" }], true),
+            ([new DataContent(new byte[] { 1 }, "audio/wav")], true),
+            ([new WebSearchToolCallContent("call1") { Queries = ["whales"] }], true),
+            ([new WebSearchToolResultContent("call1") { Outputs = [new UriContent("https://example.com", "text/html")] }], false),
+            ([new ImageGenerationToolResultContent("call2")], false),
+            ([new ImageGenerationToolResultContent("call2") { Outputs = [new DataContent(new byte[] { 1 }, "image/png")] }], true),
+            ([new FunctionCallContent("call3", "GetSize")], true),
+            ([new FunctionResultContent("call3", "30 m")], false),
+            ([new ToolApprovalRequestContent("request1", new FunctionCallContent("call4", "GetSize"))], true),
+            ([new ToolApprovalResponseContent("request1", true, new FunctionCallContent("call4", "GetSize"))], false),
+            ([new NonSerializableAIContent()], true),
+            ([], false),
+        ];
+
+        var sourceName = Guid.NewGuid().ToString();
+
+        using var innerClient = new TestChatClient
+        {
+            GetStreamingResponseAsyncCallback = CallbackAsync,
+        };
+
+        async IAsyncEnumerable<ChatResponseUpdate> CallbackAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+
+            // Only the start event has the model.
+            string? modelId = "responsemodel";
+            foreach (var (contents, _) in stream)
+            {
+                yield return new ChatResponseUpdate(ChatRole.Assistant, contents) { ModelId = modelId };
+                modelId = null;
+            }
+        }
+
+        using var chatClient = innerClient
+            .AsBuilder()
+            .UseOpenTelemetry(null, sourceName)
+            .Build();
+
+        using var timeToFirstChunkCollector = new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_to_first_chunk");
+        using var timePerOutputChunkCollector = new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_per_output_chunk");
+
+        List<bool> recorded = [];
+        int measurements = 0;
+        await foreach (var update in chatClient.GetStreamingResponseAsync([new(ChatRole.User, "Hello")]))
+        {
+            int previous = measurements;
+            measurements = timeToFirstChunkCollector.GetMeasurementSnapshot().Count + timePerOutputChunkCollector.GetMeasurementSnapshot().Count;
+            recorded.Add(measurements > previous);
+        }
+
+        Assert.Equal(stream.Select(s => s.isChunk), recorded);
+        Assert.Single(timeToFirstChunkCollector.GetMeasurementSnapshot());
+        Assert.All(
+            timeToFirstChunkCollector.GetMeasurementSnapshot().Concat(timePerOutputChunkCollector.GetMeasurementSnapshot()),
+            measurement => Assert.True(measurement.ContainsTags(new KeyValuePair<string, object?>("gen_ai.response.model", "responsemodel"))));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StreamingChunkMetrics_RecordedForPartialOutputReportedByInnerClient(bool reportsParts)
+    {
+        // The inner client only yields complete function calls and refusals. If it reported their parts, those were the chunks.
+        (ChatResponseUpdate update, bool isChunk)[] stream =
+        [
+            (new(ChatRole.Assistant, ""), false),
+            (new() { RawRepresentation = "part" }, reportsParts),
+            (new() { RawRepresentation = "part" }, reportsParts),
+            (new(ChatRole.Assistant, [new FunctionCallContent("call1", "GetSize")]), !reportsParts),
+            (new(ChatRole.Assistant, [new McpServerToolCallContent("call2", "GetSize", "server")]), !reportsParts),
+            (new(ChatRole.Assistant, [new ToolApprovalRequestContent("request1", new FunctionCallContent("call3", "GetSize"))]), !reportsParts),
+            (new(ChatRole.Assistant, [new ErrorContent("I can't help with that.") { ErrorCode = "Refusal" }]), !reportsParts),
+            (new(ChatRole.Assistant, "The whale"), true),
+        ];
+
+        Func<ChatResponseUpdate, bool> hasPartialOutput = update => reportsParts && update.RawRepresentation is "part";
+        var sourceName = Guid.NewGuid().ToString();
+
+        using var innerClient = new TestChatClient
+        {
+            GetServiceCallback = (serviceType, serviceKey) =>
+                serviceType == hasPartialOutput.GetType() && serviceKey is "__HasPartialOutput__" ? hasPartialOutput : null,
+            GetStreamingResponseAsyncCallback = (messages, options, cancellationToken) => stream.Select(s => s.update).ToAsyncEnumerable(),
+        };
+
+        using var chatClient = innerClient
+            .AsBuilder()
+            .UseOpenTelemetry(null, sourceName)
+            .Build();
+
+        using var timeToFirstChunkCollector = new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_to_first_chunk");
+        using var timePerOutputChunkCollector = new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_per_output_chunk");
+
+        List<bool> recorded = [];
+        int measurements = 0;
+        await foreach (var update in chatClient.GetStreamingResponseAsync([new(ChatRole.User, "Hello")]))
+        {
+            int previous = measurements;
+            measurements = timeToFirstChunkCollector.GetMeasurementSnapshot().Count + timePerOutputChunkCollector.GetMeasurementSnapshot().Count;
+            recorded.Add(measurements > previous);
+        }
+
+        Assert.Equal(stream.Select(s => s.isChunk), recorded);
+        Assert.Single(timeToFirstChunkCollector.GetMeasurementSnapshot());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StreamingChunkTimes_MeasuredBetweenUpdatesWithOutput(bool metricsEnabled)
+    {
+        var sourceName = Guid.NewGuid().ToString();
+        var activities = new List<Activity>();
+        using var tracerProvider = OpenTelemetry.Sdk.CreateTracerProviderBuilder()
+            .AddSource(sourceName)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        // These start after the client's own timers, so the client can't measure less.
+        TimeSpan untilFirstOutput = default;
+        TimeSpan untilSecondOutput = default;
+
+        using var innerClient = new TestChatClient
+        {
+            GetStreamingResponseAsyncCallback = CallbackAsync,
+        };
+
+        async IAsyncEnumerable<ChatResponseUpdate> CallbackAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "");
+            await Task.Delay(50, cancellationToken);
+            untilFirstOutput = stopwatch.Elapsed;
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "First");
+
+            stopwatch.Restart();
+            await Task.Delay(50, cancellationToken);
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [new UsageContent(new() { OutputTokenCount = 1 })]);
+            await Task.Delay(50, cancellationToken);
+            untilSecondOutput = stopwatch.Elapsed;
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "Second");
+            yield return new ChatResponseUpdate { FinishReason = ChatFinishReason.Stop };
+        }
+
+        using var chatClient = innerClient
+            .AsBuilder()
+            .UseOpenTelemetry(null, sourceName)
+            .Build();
+
+        using var timeToFirstChunkCollector = metricsEnabled ?
+            new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_to_first_chunk") :
+            null;
+        using var timePerOutputChunkCollector = metricsEnabled ?
+            new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_per_output_chunk") :
+            null;
+
+        await foreach (var update in chatClient.GetStreamingResponseAsync([new(ChatRole.User, "Hello")]))
+        {
+            // consume all updates
+        }
+
+        var timeToFirstChunk = Assert.IsType<double>(Assert.Single(activities).GetTagItem("gen_ai.response.time_to_first_chunk"));
+        Assert.InRange(timeToFirstChunk, untilFirstOutput.TotalSeconds, double.MaxValue);
+
+        if (metricsEnabled)
+        {
+            Assert.Equal(timeToFirstChunk, Assert.Single(timeToFirstChunkCollector!.GetMeasurementSnapshot()).Value);
+
+            double timePerOutputChunk = Assert.Single(timePerOutputChunkCollector!.GetMeasurementSnapshot()).Value;
+            Assert.InRange(timePerOutputChunk, untilSecondOutput.TotalSeconds, double.MaxValue);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task StreamingChunkTimes_NotRecordedWithoutOutput(bool metricsEnabled, bool streamFails)
+    {
+        var sourceName = Guid.NewGuid().ToString();
+        var activities = new List<Activity>();
+        using var tracerProvider = OpenTelemetry.Sdk.CreateTracerProviderBuilder()
+            .AddSource(sourceName)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        using var innerClient = new TestChatClient
+        {
+            GetStreamingResponseAsyncCallback = CallbackAsync,
+        };
+
+        async IAsyncEnumerable<ChatResponseUpdate> CallbackAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "") { ResponseId = "id1", ModelId = "responsemodel" };
+
+            if (streamFails)
+            {
+                throw new InvalidOperationException("test exception message");
+            }
+
+            yield return new ChatResponseUpdate
+            {
+                Contents = [new UsageContent(new() { InputTokenCount = 10 })],
+                FinishReason = ChatFinishReason.Stop,
+            };
+        }
+
+        using var chatClient = innerClient
+            .AsBuilder()
+            .UseOpenTelemetry(null, sourceName)
+            .Build();
+
+        using var timeToFirstChunkCollector = metricsEnabled ?
+            new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_to_first_chunk") :
+            null;
+        using var timePerOutputChunkCollector = metricsEnabled ?
+            new MetricCollector<double>(null, sourceName, "gen_ai.client.operation.time_per_output_chunk") :
+            null;
+
+        var exception = await Record.ExceptionAsync(async () =>
+        {
+            await foreach (var update in chatClient.GetStreamingResponseAsync([new(ChatRole.User, "Hello")]))
+            {
+                // consume all updates
+            }
+        });
+        Assert.Equal(streamFails, exception is InvalidOperationException);
+
+        var activity = Assert.Single(activities);
+        Assert.Equal("responsemodel", activity.GetTagItem("gen_ai.response.model"));
+        Assert.Null(activity.GetTagItem("gen_ai.response.time_to_first_chunk"));
+
+        if (metricsEnabled)
+        {
+            Assert.Empty(timeToFirstChunkCollector!.GetMeasurementSnapshot());
+            Assert.Empty(timePerOutputChunkCollector!.GetMeasurementSnapshot());
+        }
+    }
+
     private sealed class NonSerializableAIContent : AIContent;
 
     private sealed class ProviderContentConverter : JsonConverter<WebSearchToolCallContent>
